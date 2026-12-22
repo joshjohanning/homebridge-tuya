@@ -73,8 +73,8 @@ Use `127.0.0.1` only when go2rtc and Homebridge share the same network namespace
 | `enabled` | `false` | Adds recording to the existing camera controller. Restart Homebridge after changing the plugin config. |
 | `audio` | `false` | Allows microphone audio only if **Record Audio** is also on in Apple Home. Live audio is independent. |
 | `prebuffer` | `false` | Off opens RTSP only when Home requests a clip. On keeps one recording input open while recording is active and configured. |
-| `copyVideo` | `false` | Bypasses H.264 encoding to save CPU. Use only for an already compatible H.264 stream with keyframes at least as frequent as Home requests (typically every four seconds or less). |
-| `ffmpegPath` | Camera Utils default | Optional path to an executable, not a command line. Affects recording and prebuffer only. |
+| `copyVideo` | `false` | Prefer H.264 passthrough after a successful `ffprobe` check. May reduce CPU at the cost of startup latency. |
+| `ffmpegPath` | Camera Utils default | Optional executable path, not a command line. Only affects recording and prebuffering. For passthrough, install `ffprobe` beside the configured executable, or on `PATH` when unset. |
 
 ### Recording behavior and limitations
 
@@ -85,24 +85,56 @@ switch, secondary sensor or automation. Existing doorbell and floodlight control
 remain separate. A camera streaming disable option would need to take precedence
 over HKSV because both depend on the same controller; this feature does not add one.
 
-FFmpeg uses RTSP over TCP and sends fragmented MP4 through pipes. The default
-`libx264` path respects the selected frame rate and keyframe interval and does not
-upscale SD video. It is more CPU-intensive than copying. Copy mode cannot correct
-an incompatible profile, frame rate, bitrate, resolution or long keyframe interval;
-turn it off if clips fail. The recording path converts audio such as PCM mu-law
-to mono AAC-LC at 32 kHz using FFmpeg's `aac` encoder, not the live AAC-ELD encoder.
-Muted clips use a silent track. If the source has no audio, the optional audio map
-allows video-only output; set `audio` to `false` for a silent AAC track instead.
+FFmpeg uses RTSP over TCP and sends fragmented MP4 through pipes. The camera
+offers 640x360 and 640x480 at 15 and 30 fps alongside the 720p and 1080p modes
+required for legacy HAP recording. These are **output** formats, not claims
+about the camera sensor. HomeKit chooses the mode. A 640x360 source stays at
+640x360 when that mode is selected. If Home requests a larger frame, FFmpeg
+scales to the negotiated size and pads differing aspect ratios rather than
+stretching the image. This costs CPU and cannot add detail. The default
+`libx264` encoder also sets the selected frame rate, bitrate and keyframe interval.
+
+With `copyVideo` enabled, `ffprobe` checks H.264 profile, level, pixel format,
+dimensions, frame rate, packet timing, bitrate and keyframe spacing. It needs
+two timed keyframes. A warm buffer supplies the sample without a second camera
+connection. Otherwise the probe opens a short RTSP session before FFmpeg starts
+(six-second timeout). This can miss initial motion. Missing `ffprobe`, uncertain
+results and mismatches fall back to encoding. A copy startup failure can retry
+once with `libx264` before the MP4 header is sent. A sample cannot guarantee
+the source stays compatible; if clips fail, turn copying off. This option does
+not change live video encoding.
+
+When both audio settings allow it, FFmpeg converts PCM mu-law and other supported
+sources to mono AAC-LC at 32 kHz, independent of live audio. Muted recordings
+and sources without an audio stream produce **video only**, not a silent AAC track.
+Changing the microphone permission interrupts the current recording and clears
+the prebuffer so it cannot replay previously authorized audio.
 
 HAP requires advertising at least four seconds of prebuffer. With prebuffer off,
 clips have **no pre-roll** and connection startup can miss the start of motion.
-With it on, the plugin copies video into a rolling in-memory buffer of complete
-keyframe fragments (about four seconds, capped at 16 MiB). During an event a
-second FFmpeg process reads that buffer and subsequent fragments, not a second
-RTSP connection. Live view and snapshots can still open their own connections.
-No recording files are written to disk. A stalled recording times out after 20
-seconds without a complete segment. A lost prebuffer retries with backoff; requests
-during backoff use direct RTSP. A failed clip is not resumed; the next event can retry.
+With it on, the plugin keeps one FFmpeg input open and copies video into a
+rolling in-memory buffer of complete keyframe fragments. The window uses video
+decode timestamps (about four seconds, capped at 16 MiB of fragments); actual
+pre-roll depends on keyframe spacing. A second FFmpeg process reads the buffer
+and subsequent fragments, copying already encoded AAC. Live view and snapshots
+can still open separate connections. No recording files are written to disk.
+
+If the buffer has no complete fragment or none arrived in the last four seconds,
+the plugin stops that input, records directly and rebuilds the buffer after the
+clip. A timestamp discontinuity or source failure discards the buffer and retries
+after 5 seconds, doubling up to 60 seconds. Requests during backoff use direct
+RTSP. FFmpeg times out after 20 seconds without a complete segment. A failed clip
+is not resumed; the next event can retry.
+
+### Why not HKSV 3 yet?
+
+Homebridge 2.6.0 / HAP-NodeJS 2.4 still supports the legacy camera controller.
+The [modern camera API](https://github.com/homebridge/HAP-NodeJS/blob/v2.4.0/guides/UpgradingCameraPlugins.md)
+could eventually replace our recording delegate and buffer and add WebRTC.
+It requires HEVC video and Opus audio for modern clients. The example feeder
+provides 640x360 H.264 and PCM mu-law. Encoding HEVC on a Raspberry Pi, especially
+continuously, may cost more than native buffering saves. Revisit this if the
+source offers HEVC or efficient encoding is demonstrated. No HKSV 3 mode is enabled.
 
 Design reference: [Camera FFmpeg v4.4.0](https://github.com/homebridge-plugins/homebridge-camera-ffmpeg/tree/v4.4.0/src)
 (`streamingDelegate.ts`, `recordingDelegate.ts`, `prebuffer.ts`, Apache-2.0).
@@ -122,14 +154,16 @@ This plugin uses its own MIT-licensed implementation, not vendored reference cod
 
 2. Use a separate test host or isolated Homebridge instance. Do **not** install
    globally, reuse production storage, or change the working go2rtc service.
-   On the test Pi with Node 22 or 24, run from the directory containing the archive:
+   On the test Pi with Node 22.20+ (22.x) or 24.x, run from the directory containing the archive:
 
    ```sh
    mkdir -p "$HOME/tuya-hksv-test/storage"
    npm install --prefix "$HOME/tuya-hksv-test" homebridge@2.6.0 ./homebridge-plugins-homebridge-tuya-2.7.1.tgz
    cd "$HOME/tuya-hksv-test"
    command -v ffmpeg
-   ffprobe -v error -rtsp_transport tcp -show_entries stream=codec_name,width,height,sample_rate rtsp://127.0.0.1:18554/pet_feeder
+   ffprobe -v error -rtsp_transport tcp \
+     -show_entries stream=codec_name,profile,level,width,height,r_frame_rate,pix_fmt,sample_rate,channels \
+     -of json rtsp://127.0.0.1:18554/pet_feeder
    ```
 
 3. Create `storage/config.json` with a **new** bridge username, port and PIN,
@@ -145,9 +179,18 @@ This plugin uses its own MIT-licensed implementation, not vendored reference cod
 4. Pair the test bridge in a test Home with a hub. In camera settings choose
    **Stream & Allow Recording**, **Any Motion** and **Record Audio**. Verify
    live view, one motion service and a timeline clip with sound after real motion.
-   Turn Record Audio off and confirm the next clip is silent. Verify motion resets,
-   then repeat with prebuffer on and compare pre-roll and Pi load.
-5. Point only the test entry at an unused local RTSP port, restart and trigger
+   Start with both optional optimizations off. Turn Record Audio off and confirm
+   the next clip is silent, then restore audio. Check motion resets 30 seconds
+   after the last event. Close a live view during startup and reopen it.
+5. Repeat the same motion with copy only, prebuffer only, then both. Restart the
+   test instance after each configuration change. Compare a cold start with a
+   warmed buffer. Log missed activity, time to the first useful frame, audio sync,
+   clip success rate, idle and recording CPU/RSS, and the number of connections
+   and FFmpeg processes. Debug logs distinguish copying from transcoding. For
+   example, `ps -C node,ffmpeg,ffprobe,go2rtc -o pid,comm,%cpu,rss` avoids
+   printing authenticated command lines. Check Pi temperature and throttling
+   with `vcgencmd measure_temp` and `vcgencmd get_throttled` if available.
+6. Point only the test entry at an unused local RTSP port, restart and trigger
    motion. Check that Homebridge remains responsive and recording processes exit.
    Restore the URL and verify a new clip. Restart with `enabled: false` and confirm
    the same camera still streams and reports motion without recording services.
