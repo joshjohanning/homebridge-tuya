@@ -35,8 +35,9 @@ async function camera(config?: RTSPCameraConfig, cached?: hap.Accessory) {
   const deviceManager = new TuyaDeviceManager(new TuyaOpenAPI('https://example.invalid', '', ''));
   deviceManager.devices.push(device);
   const retrieveDeviceRTSP = jest.spyOn(deviceManager, 'retrieveDeviceRTSP');
+  const api: Partial<TuyaPlatform['api']> = { hap };
   const platform: Partial<TuyaPlatform> = {
-    api: { hap } as TuyaPlatform['api'], options: {} as TuyaPlatform['options'],
+    api: api as TuyaPlatform['api'], options: {} as TuyaPlatform['options'],
     config: { platform: 'TuyaPlatform', cameras: config && [config] },
     deviceManager,
     getDeviceSchemaConfig: jest.fn(), getDeviceConfig: jest.fn(),
