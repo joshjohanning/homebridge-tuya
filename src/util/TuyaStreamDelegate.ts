@@ -6,10 +6,8 @@ import {
   AudioStreamingSamplerate,
   CameraController,
   CameraControllerOptions,
-  CameraRecordingOptions,
   CameraStreamingDelegate,
   CameraStreamingOptions,
-  EventTriggerOption,
   HAP,
   H264Level,
   H264Profile,
@@ -65,14 +63,6 @@ type ActiveSession = {
     socket?: Socket;
 };
 
-/*
-interface SampleRateEntry {
-    type: AudioRecordingCodecType;
-    bitrateMode: number;
-    samplerate: AudioRecordingSamplerate[];
-    audioChannels: number;
-}
-*/
 enum _H264Profile {
     BASELINE = 0,
     MAIN = 1,
@@ -100,6 +90,7 @@ const resolutions: Resolution[] = [
 
 export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStreamingDelegate {
   public controller!: CameraController;
+  public recording?: TuyaRecordingDelegate;
 
   private pendingSessions: { [index: string]: SessionInfo };
   private ongoingSessions: { [index: string]: ActiveSession };
@@ -118,56 +109,37 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
 
   public static async create(camera: CameraAccessory): Promise<TuyaStreamingDelegate> {
     const delegate = new TuyaStreamingDelegate(camera);
-    // this.recordingDelegate = new TuyaRecordingDelegate();
-
     const streamingOptions = await TuyaStreamingDelegate.createStreamingOptions(delegate);
-
-    const recordingOptions: CameraRecordingOptions = {
-      overrideEventTriggerOptions: [
-        EventTriggerOption.MOTION,
-        EventTriggerOption.DOORBELL,
-      ],
-      prebufferLength: 4 * 1000, // prebufferLength always remains 4s ?
-      mediaContainerConfiguration: [
-        {
-          type: MediaContainerType.FRAGMENTED_MP4,
-          fragmentLength: 4000,
-        },
-      ],
-      video: {
-        parameters: {
-          profiles: [
-            H264Profile.BASELINE,
-            H264Profile.MAIN,
-            H264Profile.HIGH,
-          ],
-          levels: [
-            H264Level.LEVEL3_1,
-            H264Level.LEVEL3_2,
-            H264Level.LEVEL4_0,
-          ],
-        },
-        resolutions: resolutions,
-        type: camera.platform.api.hap.VideoCodecType.H264,
-      },
-      audio: {
-        codecs: [
-          {
-            samplerate: camera.platform.api.hap.AudioRecordingSamplerate.KHZ_32,
-            type: camera.platform.api.hap.AudioRecordingCodecType.AAC_LC,
+    const options: CameraControllerOptions = { delegate, streamingOptions };
+    const config = camera.device.camera?.hksv;
+    if (config?.enabled === true) {
+      const source = await camera.deviceManager.retrieveDeviceRTSP(camera.device);
+      delegate.recording = new TuyaRecordingDelegate(config, source, camera.log, delegate.hap);
+      options.sensors = { motion: camera.getMotionService() };
+      options.recording = {
+        delegate: delegate.recording,
+        options: {
+          // HAP requires at least four seconds even for on-demand recording.
+          prebufferLength: 4000,
+          mediaContainerConfiguration: { type: MediaContainerType.FRAGMENTED_MP4, fragmentLength: 4000 },
+          video: {
+            type: delegate.hap.VideoCodecType.H264,
+            parameters: {
+              profiles: [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH],
+              levels: [H264Level.LEVEL3_1, H264Level.LEVEL3_2, H264Level.LEVEL4_0],
+            },
+            resolutions: [...resolutions, [1280, 720, 15], [1920, 1080, 15]],
           },
-        ],
-      },
-    };
-
-    const options: CameraControllerOptions = {
-      delegate: delegate,
-      streamingOptions: streamingOptions,
-      // recording: {
-      // options: recordingOptions,
-      // delegate: this.recordingDelegate
-      // }
-    };
+          audio: {
+            codecs: {
+              samplerate: delegate.hap.AudioRecordingSamplerate.KHZ_32,
+              type: delegate.hap.AudioRecordingCodecType.AAC_LC,
+              audioChannels: 1,
+            },
+          },
+        },
+      };
+    }
 
     delegate.controller = new camera.platform.api.hap.CameraController(options);
 

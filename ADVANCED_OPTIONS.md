@@ -32,6 +32,131 @@ Before configuring, you may need to:
   - `hidden` - **optional**: Hide the schema. Defaults to `false`.
 
 
+## HomeKit Secure Video
+
+HKSV is **off by default**. It requires an existing Tuya camera (`sp`) with working
+`movement_detect_pic` events, a stable RTSP source, FFmpeg, an Apple home hub and
+an iCloud+ plan with available camera capacity. Tuya cloud MQTT still supplies motion;
+go2rtc can handle camera authentication and video connectivity.
+
+In the Homebridge plugin settings, open **RTSP Camera**, edit the camera (or add it
+once), and enable **HomeKit Secure Video**. Use the exact Tuya **Device ID**, not
+a product ID, name or URL. An unmatched HKSV entry is skipped rather than creating a
+second camera without native events. Keep any existing category override that makes
+the device a camera. Do not change the bridge mode or clear the accessory cache.
+
+Merge this into the Tuya platform object alongside `options`, **not** inside
+`deviceOverrides`. The existing `rtspUrl` supplies live view, snapshots and recordings.
+Use `127.0.0.1` only when go2rtc and Homebridge share the same network namespace.
+
+```json
+{
+  "platform": "TuyaPlatform",
+  "cameras": [
+    {
+      "deviceId": "YOUR_TUYA_DEVICE_ID",
+      "rtspUrl": "rtsp://127.0.0.1:18554/pet_feeder",
+      "hksv": {
+        "enabled": true,
+        "audio": true,
+        "prebuffer": false,
+        "copyVideo": false,
+        "ffmpegPath": "/usr/bin/ffmpeg"
+      }
+    }
+  ]
+}
+```
+
+| `cameras[].hksv` option | Default | Effect |
+| --- | --- | --- |
+| `enabled` | `false` | Adds recording to the existing camera controller. Restart Homebridge after changing the plugin config. |
+| `audio` | `false` | Allows microphone audio only if **Record Audio** is also on in Apple Home. Live audio is independent. |
+| `prebuffer` | `false` | Off opens RTSP only when Home requests a clip. On keeps one recording input open while recording is active and configured. |
+| `copyVideo` | `false` | Bypasses H.264 encoding to save CPU. Use only for an already compatible H.264 stream with keyframes at least as frequent as Home requests (typically every four seconds or less). |
+| `ffmpegPath` | Camera Utils default | Optional path to an executable, not a command line. Affects recording and prebuffer only. |
+
+### Recording behavior and limitations
+
+The controller links the existing motion service to its recording service. Tuya
+updates that sensor and resets it 30 seconds after the latest event. The home hub
+decides whether to request a recording and when to end it. There is no trigger
+switch, secondary sensor or automation. Existing doorbell and floodlight controls
+remain separate. A camera streaming disable option would need to take precedence
+over HKSV because both depend on the same controller; this feature does not add one.
+
+FFmpeg uses RTSP over TCP and sends fragmented MP4 through pipes. The default
+`libx264` path respects the selected frame rate and keyframe interval and does not
+upscale SD video. It is more CPU-intensive than copying. Copy mode cannot correct
+an incompatible profile, frame rate, bitrate, resolution or long keyframe interval;
+turn it off if clips fail. The recording path converts audio such as PCM mu-law
+to mono AAC-LC at 32 kHz using FFmpeg's `aac` encoder, not the live AAC-ELD encoder.
+Muted clips use a silent track. If the source has no audio, the optional audio map
+allows video-only output; set `audio` to `false` for a silent AAC track instead.
+
+HAP requires advertising at least four seconds of prebuffer. With prebuffer off,
+clips have **no pre-roll** and connection startup can miss the start of motion.
+With it on, the plugin copies video into a rolling in-memory buffer of complete
+keyframe fragments (about four seconds, capped at 16 MiB). During an event a
+second FFmpeg process reads that buffer and subsequent fragments, not a second
+RTSP connection. Live view and snapshots can still open their own connections.
+No recording files are written to disk. A stalled recording times out after 20
+seconds without a complete segment. A lost prebuffer retries with backoff; requests
+during backoff use direct RTSP. A failed clip is not resumed; the next event can retry.
+
+Design reference: [Camera FFmpeg v4.4.0](https://github.com/homebridge-plugins/homebridge-camera-ffmpeg/tree/v4.4.0/src)
+(`streamingDelegate.ts`, `recordingDelegate.ts`, `prebuffer.ts`, Apache-2.0).
+This plugin uses its own MIT-licensed implementation, not vendored reference code.
+
+### Test a local package on a separate Raspberry Pi instance
+
+1. In a clean checkout of the feature branch, build the package. Transfer the
+   resulting `.tgz` to the **test** Pi. The archive contains compiled JS, not
+   the build machine's FFmpeg binary.
+
+   ```sh
+   npm ci
+   npm run build
+   npm pack
+   ```
+
+2. Use a separate test host or isolated Homebridge instance. Do **not** install
+   globally, reuse production storage, or change the working go2rtc service.
+   On the test Pi with Node 22 or 24, run from the directory containing the archive:
+
+   ```sh
+   mkdir -p "$HOME/tuya-hksv-test/storage"
+   npm install --prefix "$HOME/tuya-hksv-test" homebridge@2.6.0 ./homebridge-plugins-homebridge-tuya-2.7.1.tgz
+   cd "$HOME/tuya-hksv-test"
+   command -v ffmpeg
+   ffprobe -v error -rtsp_transport tcp -show_entries stream=codec_name,width,height,sample_rate rtsp://127.0.0.1:18554/pet_feeder
+   ```
+
+3. Create `storage/config.json` with a **new** bridge username, port and PIN,
+   a test Tuya platform account/configuration and the camera settings above.
+   Use a test project with access to the camera to avoid competing with production
+   for cloud events. Use the FFmpeg path and reachable URL from step 2. Start only
+   the isolated instance:
+
+   ```sh
+   ./node_modules/.bin/homebridge -U "$PWD/storage" -P "$PWD/node_modules/@homebridge-plugins/homebridge-tuya" --strict-plugin-resolution
+   ```
+
+4. Pair the test bridge in a test Home with a hub. In camera settings choose
+   **Stream & Allow Recording**, **Any Motion** and **Record Audio**. Verify
+   live view, one motion service and a timeline clip with sound after real motion.
+   Turn Record Audio off and confirm the next clip is silent. Verify motion resets,
+   then repeat with prebuffer on and compare pre-roll and Pi load.
+5. Point only the test entry at an unused local RTSP port, restart and trigger
+   motion. Check that Homebridge remains responsive and recording processes exit.
+   Restore the URL and verify a new clip. Restart with `enabled: false` and confirm
+   the same camera still streams and reports motion without recording services.
+   Stop the test instance with Ctrl-C and remove only its test pairing to roll back.
+
+Keep the working Camera FFmpeg setup until you have confirmed clips, sound,
+restart recovery and CPU usage on the actual hub and Pi. These depend on the
+camera stream and cannot be established by the plugin's unit tests.
+
 ## Examples
 
 ### Change category code

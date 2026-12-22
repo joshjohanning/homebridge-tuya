@@ -453,8 +453,8 @@ export default class TuyaDeviceManager extends EventEmitter {
   }
 
   async retrieveDeviceRTSP(device: TuyaDevice): Promise<string> {
-    if (device['camera'] && device['camera'].rtspUrl) {
-      const cameraConfig = device['camera'] as RTSPCameraConfig;
+    if (device.camera?.rtspUrl) {
+      const cameraConfig = device.camera;
       const rtspUrl = cameraConfig.rtspUrl;
       if (rtspUrl.includes('@') || !cameraConfig.username) {
         return rtspUrl;

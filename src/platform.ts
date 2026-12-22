@@ -126,6 +126,10 @@ export class TuyaPlatform implements DynamicPlatformPlugin {
 
     this.log.debug('Finished initializing platform');
 
+    this.api.on('shutdown', () => {
+      this.accessoryHandlers.forEach(handler => handler.dispose?.());
+    });
+
     // When this event is fired it means Homebridge has restored all cached accessories from disk.
     // Dynamic Platform plugins should only register new accessories after this event was fired,
     // in order to ensure they weren't added to homebridge already. This event can also be used
@@ -205,6 +209,10 @@ export class TuyaPlatform implements DynamicPlatformPlugin {
     // add RTSP camera accessories
     (this.config as TuyaPlatformConfig).cameras?.
       filter(cconfig => !devices.map(device => device.id).includes(cconfig.deviceId)).forEach(cconfig => {
+        if (cconfig.hksv?.enabled === true) {
+          this.log.warn('Skipping unmatched HKSV camera: set Device ID to an existing Tuya camera with native motion.');
+          return;
+        }
         const device = this.deviceManager!.createRTSPCameraDevice(cconfig);
         this.addAccessory(device);
       });
@@ -520,6 +528,7 @@ export class TuyaPlatform implements DynamicPlatformPlugin {
       this.accessoryHandlers.splice(index, 1);
     }
 
+    handler.dispose?.();
     this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [handler.accessory]);
     this.log.info('Removing existing accessory from cache:', handler.accessory.displayName);
   }

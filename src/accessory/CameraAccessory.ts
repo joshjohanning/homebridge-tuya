@@ -1,4 +1,5 @@
 import { TuyaDeviceStatus } from '../device/TuyaDevice';
+import type { TuyaPlatformConfig } from '../config';
 import { TuyaStreamingDelegate } from '../util/TuyaStreamDelegate';
 import { uuidFromSeed } from '../util/util';
 import BaseAccessory from './BaseAccessory';
@@ -22,6 +23,8 @@ const SCHEMA_CODE = {
 export default class CameraAccessory extends BaseAccessory {
 
   private stream: TuyaStreamingDelegate | undefined;
+  private disposed = false;
+  private configuring = false;
 
   requiredSchema() {
     return [];
@@ -29,8 +32,8 @@ export default class CameraAccessory extends BaseAccessory {
 
   configureServices() {
     this.configureDoorbell();
-    this.configureCamera();
     this.configureMotion();
+    this.configureCamera().catch(error => this.log.error('Camera configuration failed:', error.message));
     this.configureFloodLight();
   }
 
@@ -61,25 +64,46 @@ export default class CameraAccessory extends BaseAccessory {
   }
 
   async configureCamera() {
-    if (this.stream !== undefined) {
+    if (this.stream || this.configuring || this.disposed || this.device.isVirtualDevice()) {
       return;
     }
 
-    if (this.device.isVirtualDevice()) {
-      return;
-    }
-
-    // TODO: TuyaStreamingDelegateへcamera情報をエレガントに渡す方法を検討する
-    this.platform.config.cameras?.forEach(camera => {
-      const cameraId = camera.deviceId ?? uuidFromSeed(camera.rtspUrl);
-      if (cameraId === this.device.id) {
-        this.log.info('Using RTSP URL from config for camera:', camera.rtspUrl);
-        this.device['camera'] = camera;
+    const { cameras } = this.platform.config as TuyaPlatformConfig;
+    for (const camera of cameras ?? []) {
+      if ((camera.deviceId ?? (camera.rtspUrl && uuidFromSeed(camera.rtspUrl))) !== this.device.id) {
+        continue;
       }
-    });
+      if (camera.hksv?.enabled === true && (!/^rtsp:\/\//i.test(camera.rtspUrl) || !URL.canParse(camera.rtspUrl)
+        || !new URL(camera.rtspUrl).hostname)) {
+        this.log.warn('HKSV disabled: configure a valid rtsp:// camera URL.');
+        continue;
+      }
+      this.log.info('Using configured RTSP source.');
+      this.device.camera = camera;
+    }
 
-    this.stream = await TuyaStreamingDelegate.create(this);
-    this.accessory.configureController(this.stream.controller);
+    this.configuring = true;
+    try {
+      const stream = await TuyaStreamingDelegate.create(this);
+      if (!this.disposed) {
+        this.accessory.configureController(stream.controller);
+        this.stream = stream;
+        if (stream.recording) {
+          stream.recording.attach(stream.controller);
+          const mode = stream.controller.recordingManagement!.operatingModeService;
+          this.getMotionService().getCharacteristic(this.Characteristic.StatusActive)
+            .onGet(() => this.device.online && !!mode.getCharacteristic(this.Characteristic.HomeKitCameraActive).value);
+        }
+      }
+    } finally {
+      this.configuring = false;
+    }
+  }
+
+  dispose() {
+    this.disposed = true;
+    clearTimeout(this.timer);
+    this.stream?.recording?.shutdown();
   }
 
   configureFloodLight() {

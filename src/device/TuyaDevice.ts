@@ -1,4 +1,6 @@
 
+import type { RTSPCameraConfig } from '../config';
+
 export enum TuyaDeviceSchemaMode {
   UNKNOWN = '',
   READ_WRITE = 'rw',
@@ -101,6 +103,7 @@ export default class TuyaDevice {
   icon!: string;
   category!: string;
   unbridged?: boolean;
+  camera?: RTSPCameraConfig;
   schema!: TuyaDeviceSchema[];
 
   // status

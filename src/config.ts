@@ -73,6 +73,15 @@ export interface RTSPCameraConfig {
   rtspUrl: string;
   username?: string;
   password?: string;
+  hksv?: HKSVConfig;
+}
+
+export interface HKSVConfig {
+  enabled?: boolean;
+  audio?: boolean;
+  prebuffer?: boolean;
+  copyVideo?: boolean;
+  ffmpegPath?: string;
 }
 
 export type TuyaPlatformConfigOptions = TuyaPlatformCustomConfigOptions | TuyaPlatformHomeConfigOptions;

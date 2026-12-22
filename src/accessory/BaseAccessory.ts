@@ -279,6 +279,8 @@ class BaseAccessory {
     //
   }
 
+  dispose?(): void;
+
   async onDeviceInfoUpdate(info) {
     this.updateAllValues();
   }

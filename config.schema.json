@@ -475,6 +475,41 @@
                             "x-schema-form": {
                                 "type": "password"
                             }
+                        },
+                        "hksv": {
+                            "title": "HomeKit Secure Video",
+                            "type": "object",
+                            "properties": {
+                                "enabled": {
+                                    "title": "Enable HomeKit Secure Video",
+                                    "description": "Enter the existing Tuya Device ID and an RTSP URL above to record on native motion events.",
+                                    "type": "boolean",
+                                    "default": false
+                                },
+                                "audio": {
+                                    "title": "Allow Recording Audio",
+                                    "description": "Also requires Record Audio in the Home app. Independent of live audio.",
+                                    "type": "boolean",
+                                    "default": false
+                                },
+                                "prebuffer": {
+                                    "title": "Prebuffer Recordings",
+                                    "description": "Keep a continuous RTSP connection for about four seconds of pre-roll. Off records on demand.",
+                                    "type": "boolean",
+                                    "default": false
+                                },
+                                "copyVideo": {
+                                    "title": "Copy H.264 Video Without Transcoding",
+                                    "description": "Only for compatible H.264 sources with frequent keyframes. Leave off if clips fail.",
+                                    "type": "boolean",
+                                    "default": false
+                                },
+                                "ffmpegPath": {
+                                    "title": "Recording FFmpeg Executable",
+                                    "description": "Optional executable path for recordings and prebuffering, not FFmpeg arguments.",
+                                    "type": "string"
+                                }
+                            }
                         }
                     }
                 }
@@ -746,7 +781,18 @@
                                         "cameras[].deviceName",
                                         "cameras[].rtspUrl",
                                         "cameras[].username",
-                                        "cameras[].password"
+                                        "cameras[].password",
+                                        {
+                                            "type": "fieldset",
+                                            "title": "HomeKit Secure Video",
+                                            "items": [
+                                                "cameras[].hksv.enabled",
+                                                "cameras[].hksv.audio",
+                                                "cameras[].hksv.prebuffer",
+                                                "cameras[].hksv.copyVideo",
+                                                "cameras[].hksv.ffmpegPath"
+                                            ]
+                                        }
                                     ]
                                 }
                             ]
