@@ -56,7 +56,9 @@ interface SessionInfo {
     audioSSRC: number;
 }
 
-type ActiveSession = {
+type LiveSession = {
+    info?: SessionInfo;
+    pending?: StreamRequestCallback;
     mainProcess?: FfmpegStreamingProcess;
     returnProcess?: FfmpegStreamingProcess;
     timeout?: NodeJS.Timeout;
@@ -92,16 +94,14 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
   public controller!: CameraController;
   public recording?: TuyaRecordingDelegate;
 
-  private pendingSessions: { [index: string]: SessionInfo };
-  private ongoingSessions: { [index: string]: ActiveSession };
+  private readonly sessions = new Map<string, LiveSession>();
+  private disposed = false;
 
   private readonly camera: CameraAccessory;
   private readonly hap: HAP;
   private log: PrefixLogger;
 
   private constructor(camera: CameraAccessory) {
-    this.pendingSessions = {};
-    this.ongoingSessions = {};
     this.camera = camera;
     this.hap = camera.platform.api.hap;
     this.log = new PrefixLogger(logger(), `TuyaStreamingDelegate(${camera.accessory.displayName})`);
@@ -182,10 +182,19 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
     return streamingOptions;
   }
 
-  stopStream(sessionId: string): void {
-    const session = this.ongoingSessions[sessionId];
+  shutdown() {
+    this.disposed = true;
+    for (const id of this.sessions.keys()) {
+      this.stopStream(id);
+    }
+    this.recording?.shutdown();
+  }
+
+  stopStream(sessionId: string, error = new Error('Live stream cancelled')): void {
+    const session = this.sessions.get(sessionId);
 
     if (session) {
+      this.sessions.delete(sessionId);
       if (session.timeout) {
         clearTimeout(session.timeout);
       }
@@ -208,8 +217,7 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
         this.log.error(`Error occurred terminating two-way FFmpeg process: ${error}`);
       }
 
-      delete this.ongoingSessions[sessionId];
-
+      session.pending?.(error);
       this.log.info('Stopped video stream.');
     }
   }
@@ -239,14 +247,31 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
     request: PrepareStreamRequest,
     callback: PrepareStreamCallback,
   ) {
-    const videoIncomingPort = await reservePorts({
-      count: 1,
-    });
+    const id = request.sessionID;
+    if (this.disposed || this.sessions.has(id)) {
+      callback(new Error('Camera unavailable or session already exists'));
+      return;
+    }
+    const session: LiveSession = { pending: callback };
+    this.sessions.set(id, session);
+    let videoIncomingPort: number[];
+    let audioIncomingPort: number[];
+    try {
+      videoIncomingPort = await reservePorts({ count: 1 });
+      if (this.sessions.get(id) !== session) {
+        return;
+      }
+      audioIncomingPort = await reservePorts({ count: 1 });
+    } catch (error) {
+      if (this.sessions.get(id) === session) {
+        this.stopStream(id, error as Error);
+      }
+      return;
+    }
+    if (this.sessions.get(id) !== session) {
+      return;
+    }
     const videoSSRC = this.hap.CameraController.generateSynchronisationSource();
-
-    const audioIncomingPort = await reservePorts({
-      count: 1,
-    });
     const audioSSRC = this.hap.CameraController.generateSynchronisationSource();
 
     const sessionInfo: SessionInfo = {
@@ -281,7 +306,8 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
       },
     };
 
-    this.pendingSessions[request.sessionID] = sessionInfo;
+    session.info = sessionInfo;
+    session.pending = undefined;
     callback(undefined, response);
   }
 
@@ -293,7 +319,21 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
       case this.hap.StreamRequestTypes.START: {
         this.log.debug(`Start stream requested: ${request.video.width}x${request.video.height}, ${request.video.fps} fps, ${request.video.max_bit_rate} kbps`);
 
-        await this.startStream(request, callback);
+        const session = this.sessions.get(request.sessionID);
+        if (!session?.info) {
+          callback(new Error('No prepared stream for this session'));
+          return;
+        }
+        const info = session.info;
+        session.info = undefined;
+        session.pending = callback;
+        try {
+          await this.startStream(request, session, info);
+        } catch (error) {
+          if (this.sessions.get(request.sessionID) === session) {
+            this.stopStream(request.sessionID, error as Error);
+          }
+        }
         break;
       }
 
@@ -314,7 +354,7 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
     }
   }
 
-  private async getAudioEncodingArgs(requestedCodec: AudioStreamingCodecType): Promise<{ codec: string; args: string[] }> {
+  private getAudioEncodingArgs(requestedCodec: AudioStreamingCodecType): { codec: string; args: string[] } {
     if (requestedCodec === AudioStreamingCodecType.OPUS) {
       return {
         codec: 'libopus',
@@ -344,16 +384,8 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
     return ['-vsync', '0'];
   }
 
-  private async startStream(request: StartStreamRequest, callback: StreamRequestCallback) {
-    const sessionInfo = this.pendingSessions[request.sessionID];
-
-    if (!sessionInfo) {
-      this.log.error('Error finding session information.');
-      callback(new Error('Error finding session information'));
-      return;
-    }
-
-    this.log.debug(`request: ${JSON.stringify(request)}`);
+  private async startStream(request: StartStreamRequest, activeSession: LiveSession, sessionInfo: SessionInfo) {
+    const current = () => this.sessions.get(request.sessionID) === activeSession;
 
     const vcodec = 'libx264';
     const mtu = request.video.mtu || 1316;
@@ -362,6 +394,9 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
     const videoBitrate = request.video.max_bit_rate;
 
     const rtspUrl = await this.camera.deviceManager.retrieveDeviceRTSP(this.camera.device);
+    if (!current()) {
+      return;
+    }
 
     const ffmpegArgs: string[] = [
       '-hide_banner',
@@ -388,6 +423,9 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
     // Video Stream
 
     const videoSyncArgs = await this.getVideoSyncArgs();
+    if (!current()) {
+      return;
+    }
 
     ffmpegArgs.push(
       '-map', '0:v:0',
@@ -428,7 +466,7 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
         '-vn',
       );
 
-      const audioEncodingArgs = await this.getAudioEncodingArgs(request.audio.codec);
+      const audioEncodingArgs = this.getAudioEncodingArgs(request.audio.codec);
       ffmpegArgs.push(...audioEncodingArgs.args);
 
       ffmpegArgs.push(
@@ -453,16 +491,19 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
       this.log.error(`Unsupported audio codec requested: ${request.audio.codec}`);
     }
 
-    const activeSession: ActiveSession = {};
-
     activeSession.socket = createSocket(sessionInfo.addressVersion === 'ipv6' ? 'udp6' : 'udp4');
 
     activeSession.socket.on('error', (err: Error) => {
-      this.log.error('Socket error: ' + err.message);
-      this.stopStream(request.sessionID);
+      if (current()) {
+        this.log.error('Socket error: ' + err.message);
+        this.stopStream(request.sessionID, err);
+      }
     });
 
     activeSession.socket.on('message', () => {
+      if (!current()) {
+        return;
+      }
       if (activeSession.timeout) {
         clearTimeout(activeSession.timeout);
       }
@@ -480,12 +521,18 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
       defaultFfmpegPath,
       ffmpegArgs,
       this.log,
-      this,
-      callback,
+      {
+        stopStream: id => current() && this.stopStream(id),
+        forceStopStream: id => current() && this.forceStopStream(id),
+      },
+      error => {
+        if (current()) {
+          const callback = activeSession.pending;
+          activeSession.pending = undefined;
+          callback?.(error);
+        }
+      },
     );
-
-    this.ongoingSessions[request.sessionID] = activeSession;
-    delete this.pendingSessions[request.sessionID];
   }
 
   private async fetchSnapshot(width: number, height: number): Promise<Buffer> {

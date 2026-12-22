@@ -6,7 +6,6 @@ import {
   StreamRequestCallback,
   StreamSessionIdentifier,
 } from 'homebridge';
-import os from 'os';
 import readline from 'readline';
 import { Writable } from 'stream';
 import { PrefixLogger } from './Logger';
@@ -43,8 +42,6 @@ export class FfmpegStreamingProcess {
     delegate: StreamingDelegate,
     callback?: StreamRequestCallback,
   ) {
-
-    log.debug(`Stream command: ${videoProcessor} ${ffmpegArgs.map(value => JSON.stringify(value)).join(' ')}`);
 
     let started = false;
     const startTime = Date.now();
@@ -97,22 +94,16 @@ export class FfmpegStreamingProcess {
 
       const message = 'FFmpeg exited with code: ' + code + ' and signal: ' + signal;
 
-      if (this.killTimeout && code === 0) {
+      if (this.killTimeout) {
         log.debug(message + ' (Expected)');
-      } else if (code === null || code === 255) {
-        if (this.process.killed) {
-          log.debug(message + ' (Forced)');
-        } else {
-          log.error(message + ' (Unexpected)');
-        }
       } else {
         log.error(message + ' (Error)');
-        delegate.stopStream(sessionId);
-        if (!started && callback) {
+        if (callback) {
           callback(new Error(message));
         } else {
           delegate.forceStopStream(sessionId);
         }
+        delegate.stopStream(sessionId);
       }
     });
   }
@@ -154,10 +145,14 @@ export class FfmpegStreamingProcess {
   }
 
   public stop(): void {
-    this.process.stdin.write('q' + os.EOL);
+    if (this.killTimeout || !this.process.pid || this.process.exitCode !== null || this.process.signalCode !== null) {
+      return;
+    }
+    this.process.kill('SIGTERM');
     this.killTimeout = setTimeout(() => {
       this.process.kill('SIGKILL');
     }, 2 * 1000);
+    this.killTimeout.unref();
   }
 }
 

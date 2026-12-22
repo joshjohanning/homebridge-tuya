@@ -103,7 +103,7 @@ export default class CameraAccessory extends BaseAccessory {
   dispose() {
     this.disposed = true;
     clearTimeout(this.timer);
-    this.stream?.recording?.shutdown();
+    this.stream?.shutdown();
   }
 
   configureFloodLight() {

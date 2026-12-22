@@ -1,4 +1,6 @@
 import * as hap from '@homebridge/hap-nodejs';
+import { reservePorts } from '@homebridge/camera-utils';
+import { createSocket } from 'dgram';
 import type { PlatformAccessory } from 'homebridge';
 import CameraAccessory from '../../src/accessory/CameraAccessory';
 import type { RTSPCameraConfig } from '../../src/config';
@@ -8,8 +10,11 @@ import TuyaDeviceManager from '../../src/device/TuyaDeviceManager';
 import type { TuyaPlatform } from '../../src/platform';
 import { initLogger } from '../../src/util/Logger';
 import { TuyaStreamingDelegate } from '../../src/util/TuyaStreamDelegate';
+import { FfmpegStreamingProcess, isFfmpegOptionSupported } from '../../src/util/FfmpegStreamingProcess';
 
-jest.mock('../../src/util/FfmpegStreamingProcess', () => ({ isEncoderAvailable: async () => false }));
+jest.mock('../../src/util/FfmpegStreamingProcess');
+jest.mock('@homebridge/camera-utils', () => ({ reservePorts: jest.fn() }));
+jest.mock('dgram', () => ({ ...jest.requireActual('dgram'), createSocket: jest.fn() }));
 
 const log = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() };
 const id = 'test-feeder';
@@ -56,6 +61,63 @@ async function camera(config?: RTSPCameraConfig, cached?: hap.Accessory) {
 beforeEach(() => {
   initLogger(log);
   jest.useFakeTimers();
+  jest.clearAllMocks();
+  jest.mocked(reservePorts).mockResolvedValue([5010]);
+});
+
+const media = { port: 5000, srtpCryptoSuite: 0, srtp_key: Buffer.alloc(16), srtp_salt: Buffer.alloc(14) };
+const prepare = {
+  sessionID: 'live', addressVersion: 'ipv4', sourceAddress: '127.0.0.1', targetAddress: '127.0.0.1', video: media, audio: media,
+} as const;
+const stop = { sessionID: 'live', type: hap.StreamRequestTypes.STOP } as const;
+const start = {
+  sessionID: 'live', type: hap.StreamRequestTypes.START,
+  video: { codec: 0, profile: 0, level: 0, packetizationMode: 0, width: 640, height: 360, fps: 15, pt: 99, ssrc: 1,
+    max_bit_rate: 350, rtcp_interval: 1, mtu: 1316 },
+  audio: { codec: hap.AudioStreamingCodecType.OPUS, channel: 1, bit_rate: 0, sample_rate: 16, packet_time: 20,
+    pt: 110, ssrc: 2, max_bit_rate: 24, rtcp_interval: 1, comfort_pt: 13, comfortNoiseEnabled: false },
+} as const;
+
+test('STOP cancels port reservation without overwriting a reused session ID and clears prepared streams', async () => {
+  const { stream, handler } = await camera();
+  let finish!: (ports: number[]) => void;
+  jest.mocked(reservePorts).mockImplementationOnce(() => new Promise(resolve => finish = resolve));
+  const answer = jest.fn();
+  const preparing = stream.prepareStream(prepare, answer);
+  await stream.handleStreamRequest(stop, jest.fn());
+  expect(answer).toHaveBeenCalledWith(expect.any(Error));
+  const next = jest.fn();
+  await stream.prepareStream(prepare, next);
+  finish([5020]);
+  await preparing;
+  expect(answer).toHaveBeenCalledTimes(1);
+  expect(next).toHaveBeenCalledWith(undefined, expect.objectContaining({ video: expect.objectContaining({ port: 5010 }) }));
+  await stream.handleStreamRequest(stop, jest.fn());
+  const result = jest.fn();
+  await stream.handleStreamRequest(start, result);
+  expect(result).toHaveBeenCalledWith(expect.any(Error));
+  handler.dispose();
+});
+
+test('STOP during RTSP lookup and disposal during option probing never start a late live stream', async () => {
+  const { stream, handler, retrieveDeviceRTSP } = await camera({ deviceId: id, rtspUrl });
+  await stream.prepareStream(prepare, jest.fn());
+  const answer = jest.fn();
+  const starting = stream.handleStreamRequest(start, answer);
+  await stream.handleStreamRequest(stop, jest.fn());
+  await starting;
+  expect(retrieveDeviceRTSP).toHaveBeenCalled();
+  expect(answer).toHaveBeenCalledWith(expect.any(Error));
+  expect(isFfmpegOptionSupported).not.toHaveBeenCalled();
+  await stream.prepareStream(prepare, jest.fn());
+  jest.mocked(isFfmpegOptionSupported).mockImplementationOnce(async () => {
+    handler.dispose();
+    return true;
+  });
+  await stream.handleStreamRequest(start, answer);
+  expect(answer).toHaveBeenCalledTimes(2);
+  expect(createSocket).not.toHaveBeenCalled();
+  expect(FfmpegStreamingProcess).not.toHaveBeenCalled();
 });
 
 afterEach(() => {
