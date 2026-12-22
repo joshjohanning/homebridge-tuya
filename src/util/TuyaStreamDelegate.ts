@@ -36,6 +36,7 @@ import {
 } from './TuyaRecordingDelegate';
 import { spawn } from 'child_process';
 import { createSocket, Socket } from 'dgram';
+import { videoFilter } from './FfmpegRecordingProcess';
 import { FfmpegStreamingProcess, StreamingDelegate as FfmpegStreamingDelegate, isFfmpegOptionSupported, isEncoderAvailable } from './FfmpegStreamingProcess';
 import { logger, PrefixLogger } from './Logger';
 
@@ -90,6 +91,13 @@ const resolutions: Resolution[] = [
   [1600, 1200, 30],
 ];
 
+// Offer SD at both frame rates, retaining the 720p/1080p modes required by legacy HAP.
+const recordingResolutions: Resolution[] = [
+  [640, 360, 15], [640, 360, 30], [640, 480, 15], [640, 480, 30],
+  [320, 180, 30], [320, 240, 15], [320, 240, 30], [480, 270, 30], [480, 360, 30],
+  [1280, 720, 15], [1280, 720, 30], [1920, 1080, 15], [1920, 1080, 30],
+];
+
 export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStreamingDelegate {
   public controller!: CameraController;
   public recording?: TuyaRecordingDelegate;
@@ -128,7 +136,7 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
               profiles: [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH],
               levels: [H264Level.LEVEL3_1, H264Level.LEVEL3_2, H264Level.LEVEL4_0],
             },
-            resolutions: [...resolutions, [1280, 720, 15], [1920, 1080, 15]],
+            resolutions: recordingResolutions,
           },
           audio: {
             codecs: {
@@ -147,6 +155,7 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
   }
 
   private static async createStreamingOptions(delegate: TuyaStreamingDelegate): Promise<CameraStreamingOptions> {
+    const hksv = delegate.camera.device.camera?.hksv?.enabled === true;
 
     const opusCodec = {
       type: AudioStreamingCodecType.OPUS,
@@ -162,9 +171,9 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
       video: {
         codec: {
           profiles: [H264Profile.BASELINE],
-          levels: [H264Level.LEVEL3_1],
+          levels: hksv ? [H264Level.LEVEL3_1, H264Level.LEVEL4_0] : [H264Level.LEVEL3_1],
         },
-        resolutions: resolutions,
+        resolutions: hksv ? [...recordingResolutions, [1280, 960, 30], [1024, 768, 30]] : resolutions,
       },
       audio: {
         twoWayAudio: false,
@@ -381,7 +390,7 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
     }
 
     this.log.debug('ffmpeg fps_mode is not available. Falling back to vsync.');
-    return ['-vsync', '0'];
+    return ['-vsync', this.recording ? '1' : '0'];
   }
 
   private async startStream(request: StartStreamRequest, activeSession: LiveSession, sessionInfo: SessionInfo) {
@@ -434,8 +443,7 @@ export class TuyaStreamingDelegate implements CameraStreamingDelegate, FfmpegStr
       // '-avoid_negative_ts', 'make_zero',
       '-profile:v', `${_H264Profile[request.video.profile].toLowerCase()}`,
       '-level:v', `${_H264Level[request.video.level].replace(/LEVEL(\d)_(\d)/, '$1.$2')}`,
-      // '-r', fps.toString(),
-      // '-g', `${fps * 2}`,
+      ...(this.recording ? ['-vf', videoFilter(request.video.width, request.video.height), '-r', String(fps)] : []),
       ...videoSyncArgs,
       '-c:v', vcodec,
       '-pix_fmt', 'yuv420p',

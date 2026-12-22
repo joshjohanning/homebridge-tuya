@@ -2,7 +2,6 @@ import { spawn, ChildProcessWithoutNullStreams } from 'child_process';
 import { Readable } from 'stream';
 import type { CameraRecordingConfiguration } from 'homebridge';
 import { defaultFfmpegPath } from '@homebridge/camera-utils';
-import type { HKSVConfig } from '../config';
 
 const MAX_SEGMENT_BYTES = 16 * 1024 * 1024;
 
@@ -61,6 +60,11 @@ export async function* mp4Segments(output: Readable): AsyncGenerator<Buffer> {
   }
 }
 
+export function videoFilter(width: number, height: number): string {
+  return `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,`
+    + `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
+}
+
 function videoArgs(configuration: CameraRecordingConfiguration): string[] {
   const { parameters, resolution: [width, height, fps] } = configuration.videoCodec;
   const fragment = configuration.mediaContainerConfiguration.fragmentLength;
@@ -70,33 +74,30 @@ function videoArgs(configuration: CameraRecordingConfiguration): string[] {
     '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
     '-profile:v', ['baseline', 'main', 'high'][parameters.profile],
     '-level:v', ['3.1', '3.2', '4.0'][parameters.level],
-    '-vf', `scale='min(iw,${width})':'min(ih,${height})':force_original_aspect_ratio=decrease:force_divisible_by=2`,
+    '-vf', videoFilter(width, height),
     '-b:v', `${parameters.bitRate}k`, '-maxrate', `${parameters.bitRate}k`, '-bufsize', `${parameters.bitRate * 2}k`,
     '-r', String(fps), '-g', String(frames), '-sc_threshold', '0',
   ];
 }
 
-// Without a selected output format this is the low-cost, video-copy prebuffer.
-export function recordingArgs(source: string | undefined, audio: boolean, config: HKSVConfig,
-  format?: CameraRecordingConfiguration): string[] {
+// The prebuffer remuxes video and prepares the selected AAC track once.
+export function recordingArgs(source: string | undefined, audio: boolean, format: CameraRecordingConfiguration,
+  copyVideo = false): string[] {
   const args = ['-nostdin', '-hide_banner', '-loglevel', 'error'];
   if (source) {
     args.push('-rtsp_transport', 'tcp', '-i', source);
   } else {
-    args.push('-f', 'mp4', '-i', 'pipe:0');
+    args.push('-f', 'mp4', '-analyzeduration', '100000', '-probesize', '32768', '-i', 'pipe:0');
   }
-  if (format && !audio) {
-    // Keep the negotiated AAC track, but never map the camera microphone while muted.
-    args.push('-f', 'lavfi', '-i', 'anullsrc=r=32000:cl=mono', '-shortest');
-  }
-  args.push('-map', '0:v:0', ...(!format || config.copyVideo === true ? ['-c:v', 'copy'] : videoArgs(format)));
-  if (audio || format) {
-    args.push('-map', audio ? '0:a:0?' : '1:a:0', '-c:a', 'aac', '-profile:a', 'aac_low',
-      '-ar', '32000', '-ac', '1', '-b:a', `${format?.audioCodec.bitrate ?? 64}k`);
+  args.push('-map', '0:v:0', ...(copyVideo ? ['-c:v', 'copy'] : videoArgs(format)));
+  if (audio) {
+    args.push('-map', '0:a:0?', '-c:a', ...(source ? [
+      'aac', '-profile:a', 'aac_low', '-ar', '32000', '-ac', '1', '-b:a', `${format.audioCodec.bitrate}k`,
+    ] : ['copy']));
   } else {
     args.push('-an');
   }
-  args.push('-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1');
+  args.push('-f', 'mp4', '-video_track_timescale', '90000', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1');
   return args;
 }
 

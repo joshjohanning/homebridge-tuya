@@ -488,7 +488,7 @@
                                 },
                                 "audio": {
                                     "title": "Allow Recording Audio",
-                                    "description": "Also requires Record Audio in the Home app. Independent of live audio.",
+                                    "description": "Also requires Record Audio in the Home app. Otherwise clips have no audio track. Independent of live audio.",
                                     "type": "boolean",
                                     "default": false
                                 },
@@ -499,8 +499,8 @@
                                     "default": false
                                 },
                                 "copyVideo": {
-                                    "title": "Copy H.264 Video Without Transcoding",
-                                    "description": "Only for compatible H.264 sources with frequent keyframes. Leave off if clips fail.",
+                                    "title": "Prefer Compatible H.264 Passthrough",
+                                    "description": "Check video with ffprobe and transcode if incompatible or unverified. Probing on demand may delay recording.",
                                     "type": "boolean",
                                     "default": false
                                 },

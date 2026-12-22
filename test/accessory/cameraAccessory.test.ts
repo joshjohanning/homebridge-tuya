@@ -139,6 +139,8 @@ test('the existing Tuya motion service is the only recording trigger and resets 
   const { accessory, handler, stream, retrieveDeviceRTSP } = await camera(enabled);
   const motion = handler.getMotionService();
   const detected = motion.getCharacteristic(Characteristic.MotionDetected);
+  const modes = stream.controller.recordingManagement?.options?.video.resolutions;
+  expect(modes).toEqual(expect.arrayContaining([[640, 360, 15], [640, 360, 30], [1280, 720, 15], [1920, 1080, 30]]));
   expect(stream.controller.motionService).toBe(motion);
   expect(stream.controller.recordingManagement?.recordingManagementService.linkedServices).toContain(motion);
   expect(retrieveDeviceRTSP).toHaveBeenCalledWith(handler.device);
